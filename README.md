@@ -100,14 +100,14 @@ espinctree [-L N] [-d N] [-b] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.yaml 
 | `-r FILE` | Reverse: `FILE` as the top line, then each active device that includes it (directly or indirectly), with the chain down to it, and a device count. |
 | `-o` | Orphans: yaml files in subfolders under the esphome config folder that no active device uses, with a count. `OLD/` and `TESTS/` folders are skipped. |
 | `-m` | Problems only: `[MISSING]`, `[CYCLE]` and `[unresolved]`, each with the chain from its root. Combine with `-t` to check active devices only. |
-| `-R DIR` | Use `DIR` as the esphome config folder (overrides `TREEINC_ROOT`). |
+| `-R DIR` | Use `DIR` as the esphome config folder (overrides `ESPINCTREE_ROOT`). |
 | `-h`, `--help` | Show help. |
 
 ### Esphome config folder (root)
 
 `-t`, `-r` and `-o` need to know the esphome config folder. The first match wins:
 
-1. `-R DIR`, or the `TREEINC_ROOT` environment variable.
+1. `-R DIR`, or the `ESPINCTREE_ROOT` environment variable.
 2. The git top folder, if it has top-level yaml files. If the current folder is
    that git top and contains a nested `esphome/` git repository with top-level
    yaml (for example Home Assistant `/config` with `/config/esphome`), that

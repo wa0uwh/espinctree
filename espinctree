@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # espinctree - show ESPHome !include tree
 # Authors: Grok and Eldon R. Brown - WA0UWH
-# Rev: 20261214:0925
+# Rev: 20261214:0944
 
 # Usage: espinctree [-L N] [-d N] [-b] [file.yaml | dir ...]
 #   No argument = ".". Directory: one root with every yaml file as a branch.
@@ -41,10 +41,10 @@ Usage: espinctree [-L N] [-d N] [-b] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [fil
   -h            this help
 
   esphome config folder (root) for -t, -r and -o, first match wins:
-    -R DIR or TREEINC_ROOT; else the git top folder, if it has top-level
+    -R DIR or ESPINCTREE_ROOT; else the git top folder, if it has top-level
     yaml; else walk up to the first folder holding secrets.yaml or
     .esphome/; else the current folder.
-  -R DIR        use DIR as the esphome config folder (overrides TREEINC_ROOT)
+  -R DIR        use DIR as the esphome config folder (overrides ESPINCTREE_ROOT)
 
   -t            trim to active devices.
                 Active devices = top-level *.yaml/*.yml in the esphome config
@@ -59,7 +59,7 @@ Usage: espinctree [-L N] [-d N] [-b] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [fil
   -r FILE       reverse: FILE as the top line, then each active device that
                 includes it (directly or indirectly) with the chain down to it
   -o            orphans: yaml files in every subfolder under the esphome
-                config folder (shared include folders such as EspAux/;
+                config folder (shared include folders such as common/ or packages/;
                 skip rules, plus OLD/ and TESTS/) that no active device uses,
                 one path per line, with a count
   -m            problems only: [MISSING], [CYCLE] and [unresolved], each with
@@ -69,7 +69,7 @@ Usage: espinctree [-L N] [-d N] [-b] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [fil
   .gitignore: if git is available and the esphome config folder is a git work
   tree, files and folders that git ignores are skipped in every listing mode
   (plain walk, -t, -r, -o, -m). If the start folder or file is itself inside
-  an ignored path (such as ERB/), nothing below it is filtered. Include
+  an ignored path (such as a scratch or archive folder), nothing below it is filtered. Include
   targets are still followed and shown even if ignored, marked [ignored].
   Without git or a repo, only the built-in skips apply.
 
@@ -605,14 +605,14 @@ HasTopYaml() {  # $1 dir: has at least one top-level *.yaml / *.yml
 
 FindEspRoot() {  # v2.1 generic root detection, first match wins
   local D T
-  # 1. -R DIR or TREEINC_ROOT
+  # 1. -R DIR or ESPINCTREE_ROOT
   if [ -n "$RootOpt" ]; then
     if [ -d "$RootOpt" ]; then EspRoot=$(cd "$RootOpt" && pwd -P); return 0; fi
     echo "espinctree: -R folder not found: $RootOpt" >&2; return 1
   fi
-  if [ -n "${TREEINC_ROOT}" ]; then
-    if [ -d "$TREEINC_ROOT" ]; then EspRoot=$(cd "$TREEINC_ROOT" && pwd -P); return 0; fi
-    echo "espinctree: TREEINC_ROOT folder not found: $TREEINC_ROOT" >&2; return 1
+  if [ -n "${ESPINCTREE_ROOT}" ]; then
+    if [ -d "$ESPINCTREE_ROOT" ]; then EspRoot=$(cd "$ESPINCTREE_ROOT" && pwd -P); return 0; fi
+    echo "espinctree: ESPINCTREE_ROOT folder not found: $ESPINCTREE_ROOT" >&2; return 1
   fi
   # 2. git top folder, if it has top-level yaml
   if command -v git >/dev/null 2>&1; then
