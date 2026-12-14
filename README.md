@@ -101,6 +101,7 @@ espinctree [-f] [-a] [-D] [-L N] [-d N] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [
 | `file.yaml` | That file as the root, its includes as branches. |
 | `directory` | That directory as the root (sorted). |
 | several arguments | One root each, with a blank line between roots. |
+| shell glob, e.g. `lab-blinker-*` | The shell expands it to matching files; each becomes its own root, so `espinctree lab-blinker-*` shows one tree per matching device (in `demo/`, try `espinctree *-sensor.yaml`). |
 | `-L N` | Directory walk depth, like `tree` (1 = start directory only). |
 | `-d N` | Maximum include depth (1 = direct includes only). |
 | `-f` | Full relative paths: the flat layout, each node as a path relative to the current directory (`./path` style). |
