@@ -21,8 +21,12 @@ devices that are actually in use.
 
 Features:
 
-- Paths are printed relative to the current directory, so they can be
+- By default, names are shown as basenames with folders as tree nodes, like
+  the `tree` command, so each line is identified by its place in the tree.
+  `-f` shows full relative paths (`./path` style), which can be
   Ctrl-clicked in the VS Code / Studio Code Server terminal.
+- In directory mode only top files are listed as roots: files that no other
+  file in the listed subtree includes. `-a` lists all files as roots.
 - Consecutive identical sibling includes collapse to one line with `(xN)`.
 - Markers flag problems: `[MISSING]`, `[unresolved]`, `[CYCLE]` and more.
 - `-t` trims the listing to active devices, `-r` shows which devices use a
@@ -84,18 +88,20 @@ Tip: add a short alias or symlink if you like, e.g. `ln -s espinctree treeInc`.
 ## Usage
 
 ~~~text
-espinctree [-L N] [-d N] [-b] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.yaml | directory ...]
+espinctree [-f] [-a] [-L N] [-d N] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.yaml | directory ...]
 ~~~
 
 | Argument / option | What it does |
 | --- | --- |
-| (no argument) | Start at `.`: one root `.` with every yaml file under it as a branch. |
+| (no argument) | Start at `.`: one root `.` with the folders and top files under it. |
 | `file.yaml` | That file as the root, its includes as branches. |
-| `directory` | That directory as the root, its yaml files as branches (sorted). |
+| `directory` | That directory as the root (sorted). |
 | several arguments | One root each, with a blank line between roots. |
 | `-L N` | Directory walk depth, like `tree` (1 = start directory only). |
 | `-d N` | Maximum include depth (1 = direct includes only). |
-| `-b` | Show basenames only (default: paths relative to the current directory). |
+| `-f` | Full relative paths: the flat layout, each node as a path relative to the current directory (`./path` style). |
+| `-b` | No-op, kept for compatibility: same as the default basename view. |
+| `-a` | All files as roots: in directory mode also list files that another file in the start subtree includes (the old behavior). |
 | `-t` | Trim to active devices (see below). |
 | `-r FILE` | Reverse: `FILE` as the top line, then each active device that includes it (directly or indirectly), with the chain down to it, and a device count. |
 | `-o` | Orphans: yaml files in subfolders under the esphome config folder that no active device uses, with a count. `OLD/` and `TESTS/` folders are skipped. |
@@ -114,6 +120,19 @@ espinctree [-L N] [-d N] [-b] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.yaml 
    `esphome/` folder is used.
 3. Walking up to the first folder holding `secrets.yaml` or `.esphome/`.
 4. The current folder.
+
+### Display modes and top files
+
+- Default view: basenames. In directory mode the root files are grouped under
+  folder nodes (for example `Boards/` -> `esp01_1m/` -> `base.yaml`);
+  include children under a file show the basename.
+- `-f`: full relative paths in the flat layout (one root branch per file).
+- Top files: in directory mode, with or without `-t`, only files that no
+  other listed file in the start subtree includes are shown as roots. With
+  `-t` this is decided among the used files. `-a` lists all files as roots.
+- `-r`, `-o` and `-m` are lookup outputs and always show full relative
+  paths, in the default view and with `-f`.
+- `espinctree -h` describes every option.
 
 ### Active devices (`-t`)
 
@@ -180,10 +199,52 @@ All samples below were produced by running `espinctree` inside `demo/`.
 
 ## Sample output
 
+All samples were produced by running `espinctree` inside `demo/`.
+
 ### Plain: `espinctree`
 
-Every yaml file under `.` as a branch, with its includes nested under it.
-Shared files also appear as their own branches.
+Default view: folders as tree nodes, top files only as roots. Shared files that
+a device includes (such as `common/base.yaml` and the files under
+`common/network/`) appear under the files that include them, not as separate
+roots.
+
+~~~text
+.
+├── common/
+│   ├── OLD/
+│   │   └── wifi_v1.yaml
+│   └── sensors/
+│       └── bme280.yaml
+├── garage-door.yaml
+│   ├── base.yaml
+│   │   ├── wifi.yaml
+│   │   ├── api.yaml
+│   │   ├── ota.yaml
+│   │   └── status_led.yaml
+│   ├── status_led.yaml (x2)
+│   └── garage_cover.yaml [MISSING]
+├── kitchen-sensor.yaml
+│   ├── wifi.yaml
+│   ├── api.yaml
+│   └── sht30.yaml
+├── living-room-sensor.yaml
+│   ├── wifi.yaml
+│   ├── api.yaml
+│   └── dht22.yaml
+└── porch-light.yaml
+    ├── base.yaml
+    │   ├── wifi.yaml
+    │   ├── api.yaml
+    │   ├── ota.yaml
+    │   └── status_led.yaml
+    ├── pir.yaml
+    └── common/sensors/${motionType}.yaml [unresolved]
+~~~
+
+### Full paths, all files: `espinctree -f -a`
+
+`-f` shows full relative paths in the flat layout, and `-a` lists every
+yaml file as a root, including files that other files include.
 
 ~~~text
 .
@@ -229,37 +290,36 @@ Shared files also appear as their own branches.
 
 ### Trim to active devices: `espinctree -t`
 
-One tree per active device. The shared files under `common/` no longer appear
-as separate top-level branches.
+One tree per active device.
 
 ~~~text
-./garage-door.yaml
-├── ./common/base.yaml
-│   ├── ./common/network/wifi.yaml
-│   ├── ./common/network/api.yaml
-│   ├── ./common/network/ota.yaml
-│   └── ./common/status_led.yaml
-├── ./common/status_led.yaml (x2)
-└── ./common/garage_cover.yaml [MISSING]
+garage-door.yaml
+├── base.yaml
+│   ├── wifi.yaml
+│   ├── api.yaml
+│   ├── ota.yaml
+│   └── status_led.yaml
+├── status_led.yaml (x2)
+└── garage_cover.yaml [MISSING]
 
-./kitchen-sensor.yaml
-├── ./common/network/wifi.yaml
-├── ./common/network/api.yaml
-└── ./common/sensors/sht30.yaml
+kitchen-sensor.yaml
+├── wifi.yaml
+├── api.yaml
+└── sht30.yaml
 
-./living-room-sensor.yaml
-├── ./common/network/wifi.yaml
-├── ./common/network/api.yaml
-└── ./common/sensors/dht22.yaml
+living-room-sensor.yaml
+├── wifi.yaml
+├── api.yaml
+└── dht22.yaml
 
-./porch-light.yaml
-├── ./common/base.yaml
-│   ├── ./common/network/wifi.yaml
-│   ├── ./common/network/api.yaml
-│   ├── ./common/network/ota.yaml
-│   └── ./common/status_led.yaml
-├── ./common/sensors/pir.yaml
-└── ./common/sensors/${motionType}.yaml [unresolved]
+porch-light.yaml
+├── base.yaml
+│   ├── wifi.yaml
+│   ├── api.yaml
+│   ├── ota.yaml
+│   └── status_led.yaml
+├── pir.yaml
+└── common/sensors/${motionType}.yaml [unresolved]
 ~~~
 
 ### Reverse: `espinctree -r common/network/wifi.yaml`
