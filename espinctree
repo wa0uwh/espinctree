@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # espinctree - show ESPHome !include tree
 # Authors: Grok and Eldon R. Brown - WA0UWH
-# Rev: 20261214:1018
+# Rev: 20261214:1125
 
 # Usage: espinctree [-L N] [-d N] [-b] [file.yaml | dir ...]
 #   No argument = ".". Directory: one root with every yaml file as a branch.
@@ -16,6 +16,7 @@ IncDepth=""      # -d N : max include depth
 BaseOnly=1       # default: basename view with folder nodes; -f sets 0 (full relative paths)
 FullPaths=0      # -f : full relative paths, flat root list
 ShowAll=0        # -a : list every file as a root (no top-files filter)
+DirsFirst=0      # -D : folder nodes before files (rev 1018 order)
 CwdAbs=""        # physical cwd, set at start
 Tab=$'\t'
 Args=()
@@ -28,7 +29,7 @@ Trimmed=0         # set while a -t listing filters to used files
 Usage() {
   cat <<'EOF'
 espinctree - show ESPHome !include tree
-Usage: espinctree [-f] [-a] [-L N] [-d N] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.yaml | directory ...]
+Usage: espinctree [-f] [-a] [-D] [-L N] [-d N] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.yaml | directory ...]
 
   no argument   start at "." : one root "." with the folders and top files under it
   file.yaml     that file as the root, its includes as branches
@@ -47,6 +48,11 @@ Usage: espinctree [-f] [-a] [-L N] [-d N] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h]
                 another file in the start subtree includes (old behavior).
                 Default: only top files, i.e. files that no other file in
                 the start subtree includes (with -t: among the used files).
+  -D            folders first: in the default folder view, at every level
+                list folder nodes before files (the order used before).
+                Default: files first (sorted by name), then folders (sorted).
+                With -f (flat list): files in the start folder first, then
+                files in subfolders, sorted by path within each depth.
 
   Consecutive identical sibling includes (same resolved file) collapse to
   one line with (xN).
@@ -113,6 +119,7 @@ while [ $# -gt 0 ]; do
     -b) BaseOnly=1 ;;
     -f) BaseOnly=0; FullPaths=1 ;;
     -a) ShowAll=1 ;;
+    -D) DirsFirst=1 ;;
     -t) OptT=1 ;;
     -o) OptO=1 ;;
     -m) OptM=1 ;;
@@ -538,7 +545,17 @@ FilterTopFiles() {  # keep files in Files[] that no other file in Files[] includ
 }
 
 PrintFlatRoots() {  # -f : flat list of root files, full relative paths
-  local Start="$1"
+  local Start="$1" Rel
+  # default: shallower files first (start folder, then subfolders), path order
+  # within a depth; -D: plain path order as before
+  if [ $DirsFirst -eq 0 ] && [ ${#Files[@]} -gt 0 ]; then
+    local -a Reordered=()
+    while IFS= read -r Rel; do [ -n "$Rel" ] && Reordered+=("$Rel"); done < <(
+      for Rel in "${Files[@]}"; do
+        printf '%s\t%s\n' "$(printf '%s' "$Rel" | tr -cd '/' | wc -c)" "$Rel"
+      done | sort -k1,1n -k2,2 | cut -f2)
+    Files=("${Reordered[@]}")
+  fi
   local -a CText=() CAct=() CPath=() CChain=() CKey=()
   local Count=${#Files[@]} I R Rel
   for ((I = 0; I < Count; I++)); do
@@ -594,9 +611,14 @@ PrintFolderChildren() {  # node $1, prefix $2, start $3
   for K in "${Kids[@]}"; do
     if [ "${NDir[$K]}" = 1 ]; then DF+=("$K"); else FF+=("$K"); fi
   done
-  # folders first, each group sorted by name
+  # default: files first, then folders (-D: folders first); each group sorted by name
+  if [ $DirsFirst -eq 1 ]; then
   while IFS= read -r Idx; do [ -n "$Idx" ] && Sorted+=("$Idx"); done < <(for K in "${DF[@]}"; do printf '%s\t%s\n' "${NName[$K]}" "$K"; done | sort | cut -f2)
   while IFS= read -r Idx; do [ -n "$Idx" ] && Sorted+=("$Idx"); done < <(for K in "${FF[@]}"; do printf '%s\t%s\n' "${NName[$K]}" "$K"; done | sort | cut -f2)
+  else
+  while IFS= read -r Idx; do [ -n "$Idx" ] && Sorted+=("$Idx"); done < <(for K in "${FF[@]}"; do printf '%s\t%s\n' "${NName[$K]}" "$K"; done | sort | cut -f2)
+  while IFS= read -r Idx; do [ -n "$Idx" ] && Sorted+=("$Idx"); done < <(for K in "${DF[@]}"; do printf '%s\t%s\n' "${NName[$K]}" "$K"; done | sort | cut -f2)
+  fi
   N=${#Sorted[@]}
   for ((I = 0; I < N; I++)); do
     K=${Sorted[$I]}

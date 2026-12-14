@@ -25,6 +25,10 @@ Features:
   the `tree` command, so each line is identified by its place in the tree.
   `-f` shows full relative paths (`./path` style), which can be
   Ctrl-clicked in the VS Code / Studio Code Server terminal.
+- In the default folder view, at every level files come first (sorted by
+  name), then folders (sorted). `-D` puts folders first instead. With `-f`,
+  roots in the start folder come first, then roots in subfolders (sorted by
+  path within each depth); `-f -D` keeps plain path order.
 - In directory mode only top files are listed as roots: files that no other
   file in the listed subtree includes. `-a` lists all files as roots.
 - Consecutive identical sibling includes collapse to one line with `(xN)`.
@@ -88,7 +92,7 @@ Tip: add a short alias or symlink if you like, e.g. `ln -s espinctree treeInc`.
 ## Usage
 
 ~~~text
-espinctree [-f] [-a] [-L N] [-d N] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.yaml | directory ...]
+espinctree [-f] [-a] [-D] [-L N] [-d N] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.yaml | directory ...]
 ~~~
 
 | Argument / option | What it does |
@@ -102,6 +106,7 @@ espinctree [-f] [-a] [-L N] [-d N] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.
 | `-f` | Full relative paths: the flat layout, each node as a path relative to the current directory (`./path` style). |
 | `-b` | No-op, kept for compatibility: same as the default basename view. |
 | `-a` | All files as roots: in directory mode also list files that another file in the start subtree includes (the old behavior). |
+| `-D` | Folders first: in the default folder view, at every level list folder nodes before files (the order used before rev 20261214:1125). By default files come first (sorted by name), then folders (sorted). With `-f` (flat list), `-D` keeps plain path order instead of shallower files first. |
 | `-t` | Trim to active devices (see below). |
 | `-r FILE` | Reverse: `FILE` as the top line, then each active device that includes it (directly or indirectly), with the chain down to it, and a device count. |
 | `-o` | Orphans: yaml files in subfolders under the esphome config folder that no active device uses, with a count. `OLD/` and `TESTS/` folders are skipped. |
@@ -126,6 +131,8 @@ espinctree [-f] [-a] [-L N] [-d N] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.
 - Default view: basenames. In directory mode the root files are grouped under
   folder nodes (for example `Boards/` -> `esp01_1m/` -> `base.yaml`);
   include children under a file show the basename.
+- Order: at every level of the folder view, files come first (sorted by
+  name), then folders (sorted). `-D` lists folders first, then files.
 - `-f`: full relative paths in the flat layout (one root branch per file).
 - Top files: in directory mode, with or without `-t`, only files that no
   other listed file in the start subtree includes are shown as roots. With
@@ -210,6 +217,43 @@ roots.
 
 ~~~text
 .
+├── garage-door.yaml
+│   ├── base.yaml
+│   │   ├── wifi.yaml
+│   │   ├── api.yaml
+│   │   ├── ota.yaml
+│   │   └── status_led.yaml
+│   ├── status_led.yaml (x2)
+│   └── garage_cover.yaml [MISSING]
+├── kitchen-sensor.yaml
+│   ├── wifi.yaml
+│   ├── api.yaml
+│   └── sht30.yaml
+├── living-room-sensor.yaml
+│   ├── wifi.yaml
+│   ├── api.yaml
+│   └── dht22.yaml
+├── porch-light.yaml
+│   ├── base.yaml
+│   │   ├── wifi.yaml
+│   │   ├── api.yaml
+│   │   ├── ota.yaml
+│   │   └── status_led.yaml
+│   ├── pir.yaml
+│   └── common/sensors/${motionType}.yaml [unresolved]
+└── common/
+    ├── OLD/
+    │   └── wifi_v1.yaml
+    └── sensors/
+        └── bme280.yaml
+~~~
+
+### Folders first: `espinctree -D`
+
+`-D` shows the same tree with folder nodes before files at every level.
+
+~~~text
+.
 ├── common/
 │   ├── OLD/
 │   │   └── wifi_v1.yaml
@@ -248,20 +292,6 @@ yaml file as a root, including files that other files include.
 
 ~~~text
 .
-├── ./common/OLD/wifi_v1.yaml
-├── ./common/base.yaml
-│   ├── ./common/network/wifi.yaml
-│   ├── ./common/network/api.yaml
-│   ├── ./common/network/ota.yaml
-│   └── ./common/status_led.yaml
-├── ./common/network/api.yaml
-├── ./common/network/ota.yaml
-├── ./common/network/wifi.yaml
-├── ./common/sensors/bme280.yaml
-├── ./common/sensors/dht22.yaml
-├── ./common/sensors/pir.yaml
-├── ./common/sensors/sht30.yaml
-├── ./common/status_led.yaml
 ├── ./garage-door.yaml
 │   ├── ./common/base.yaml
 │   │   ├── ./common/network/wifi.yaml
@@ -278,14 +308,28 @@ yaml file as a root, including files that other files include.
 │   ├── ./common/network/wifi.yaml
 │   ├── ./common/network/api.yaml
 │   └── ./common/sensors/dht22.yaml
-└── ./porch-light.yaml
-    ├── ./common/base.yaml
-    │   ├── ./common/network/wifi.yaml
-    │   ├── ./common/network/api.yaml
-    │   ├── ./common/network/ota.yaml
-    │   └── ./common/status_led.yaml
-    ├── ./common/sensors/pir.yaml
-    └── ./common/sensors/${motionType}.yaml [unresolved]
+├── ./porch-light.yaml
+│   ├── ./common/base.yaml
+│   │   ├── ./common/network/wifi.yaml
+│   │   ├── ./common/network/api.yaml
+│   │   ├── ./common/network/ota.yaml
+│   │   └── ./common/status_led.yaml
+│   ├── ./common/sensors/pir.yaml
+│   └── ./common/sensors/${motionType}.yaml [unresolved]
+├── ./common/base.yaml
+│   ├── ./common/network/wifi.yaml
+│   ├── ./common/network/api.yaml
+│   ├── ./common/network/ota.yaml
+│   └── ./common/status_led.yaml
+├── ./common/status_led.yaml
+├── ./common/OLD/wifi_v1.yaml
+├── ./common/network/api.yaml
+├── ./common/network/ota.yaml
+├── ./common/network/wifi.yaml
+├── ./common/sensors/bme280.yaml
+├── ./common/sensors/dht22.yaml
+├── ./common/sensors/pir.yaml
+└── ./common/sensors/sht30.yaml
 ~~~
 
 ### Trim to active devices: `espinctree -t`
