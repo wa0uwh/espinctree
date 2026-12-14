@@ -1,0 +1,15 @@
+# Demo device: kitchen temperature/humidity
+substitutions:
+  devName: kitchen-sensor
+
+esphome:
+  name: ${devName}
+  friendly_name: Kitchen Sensor
+
+esp32:
+  board: esp32dev
+
+packages:
+  wifi: !include common/network/wifi.yaml
+  api: !include common/network/api.yaml
+  sht: !include common/sensors/sht30.yaml

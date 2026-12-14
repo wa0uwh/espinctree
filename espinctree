@@ -1,0 +1,1008 @@
+#!/usr/bin/env bash
+# espinctree - show ESPHome !include tree
+# Authors: Grok and Eldon R. Brown - WA0UWH
+# Rev: 20261214:0925
+
+# Usage: espinctree [-L N] [-d N] [-b] [file.yaml | dir ...]
+#   No argument = ".". Directory: one root with every yaml file as a branch.
+#   File: the file as root. Includes are followed recursively; repeats collapse (xN).
+#   Pure bash + POSIX/BusyBox awk, find, sort. v1: tree only.
+
+set -f
+export LC_ALL=C
+
+DirDepth=""      # -L N : directory walk depth (1 = start dir only)
+IncDepth=""      # -d N : max include depth
+BaseOnly=0       # -b : basenames only
+CwdAbs=""        # physical cwd, set at start
+Tab=$'\t'
+Args=()
+Errors=0
+OptT=0; OptR=0; OptO=0; OptM=0
+RootOpt=""        # -R DIR : esphome config folder
+RevFile=""
+Trimmed=0         # set while a -t listing filters to used files
+
+Usage() {
+  cat <<'EOF'
+espinctree - show ESPHome !include tree
+Usage: espinctree [-L N] [-d N] [-b] [-t] [-m] [-o] [-r FILE] [-R DIR] [-h] [file.yaml | directory ...]
+
+  no argument   start at "." : one root "." with every yaml file under it as a branch
+  file.yaml     that file as the root, its includes as branches
+  directory     that directory as the root, its yaml files as branches (sorted)
+  Several arguments: one root each, a blank line between roots.
+
+  Consecutive identical sibling includes collapse to one line with (xN).
+  -L N          directory walk depth, like tree (1 = start directory only)
+  -d N          max include depth (1 = direct includes only)
+  -b            show basenames only (default: each node as a path relative
+                to the current directory, so VS Code terminals can Ctrl-click it)
+  -h            this help
+
+  esphome config folder (root) for -t, -r and -o, first match wins:
+    -R DIR or TREEINC_ROOT; else the git top folder, if it has top-level
+    yaml; else walk up to the first folder holding secrets.yaml or
+    .esphome/; else the current folder.
+  -R DIR        use DIR as the esphome config folder (overrides TREEINC_ROOT)
+
+  -t            trim to active devices.
+                Active devices = top-level *.yaml/*.yml in the esphome config
+                folder that have a top-level "esphome:" line, except
+                A_README.yaml, secrets.yaml, names starting with "." or "_",
+                backup names and .gitignore'd files.
+                From the root: one tree per active device.
+                From a subfolder: only the yaml files there that an active
+                device uses (directly or indirectly).
+                With a file: shown only if an active device uses it.
+                From a parent of the root (e.g. /config): as from the root.
+  -r FILE       reverse: FILE as the top line, then each active device that
+                includes it (directly or indirectly) with the chain down to it
+  -o            orphans: yaml files in every subfolder under the esphome
+                config folder (shared include folders such as EspAux/;
+                skip rules, plus OLD/ and TESTS/) that no active device uses,
+                one path per line, with a count
+  -m            problems only: [MISSING], [CYCLE] and [unresolved], each with
+                the chain from its root. Roots are those of a normal run, or
+                with -t the active devices.
+
+  .gitignore: if git is available and the esphome config folder is a git work
+  tree, files and folders that git ignores are skipped in every listing mode
+  (plain walk, -t, -r, -o, -m). If the start folder or file is itself inside
+  an ignored path (such as ERB/), nothing below it is filtered. Include
+  targets are still followed and shown even if ignored, marked [ignored].
+  Without git or a repo, only the built-in skips apply.
+
+  Include lists are cached in memory for one run only; no cache kept between runs.
+
+Markers:
+  [MISSING]     target file or directory does not exist
+  [unresolved]  path contains a substitution such as ${var}
+  [CYCLE]       file is already on this include chain (not followed)
+  [remote]      remote package (github://, http(s)://, url:/files:); not followed
+  [no file:]    block "!include" with no file: line
+  (dir)         directory include (!include_dir_*)
+  [ignored]     included file or folder is listed in .gitignore
+
+Directory walks skip secrets.yaml, .esphome/, archive/, TEMP/, .git/, _private*,
+any file or folder with "bak" or "backup" in its name, dot-files and editor
+swap/temp files (.*.swp, .*.swo, *~, .#*).
+EOF
+}
+
+IsNum() { [[ "$1" =~ ^[0-9]+$ ]]; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) Usage; exit 0 ;;
+    -b) BaseOnly=1 ;;
+    -t) OptT=1 ;;
+    -o) OptO=1 ;;
+    -m) OptM=1 ;;
+    -R) shift; if [ $# -eq 0 ]; then echo "espinctree: -R needs a folder" >&2; exit 2; fi; RootOpt="$1" ;;
+    -R*) RootOpt=${1#-R} ;;
+    -r) shift; if [ $# -eq 0 ]; then echo "espinctree: -r needs a file" >&2; exit 2; fi; OptR=1; RevFile="$1" ;;
+    -L) shift; if [ $# -eq 0 ] || ! IsNum "$1"; then echo "espinctree: -L needs a number" >&2; exit 2; fi; DirDepth=$1 ;;
+    -L*) DirDepth=${1#-L}; if ! IsNum "$DirDepth"; then echo "espinctree: bad -L value: $1" >&2; exit 2; fi ;;
+    -d) shift; if [ $# -eq 0 ] || ! IsNum "$1"; then echo "espinctree: -d needs a number" >&2; exit 2; fi; IncDepth=$1 ;;
+    -d*) IncDepth=${1#-d}; if ! IsNum "$IncDepth"; then echo "espinctree: bad -d value: $1" >&2; exit 2; fi ;;
+    --) shift; while [ $# -gt 0 ]; do Args+=("$1"); shift; done; break ;;
+    -*) echo "espinctree: unknown option: $1" >&2; exit 2 ;;
+    *) Args+=("$1") ;;
+  esac
+  shift
+done
+[ ${#Args[@]} -eq 0 ] && Args=(".")
+
+# ---------------------------------------------------------------------------
+# ListIncludes FILE : prints one line per include, in file order:
+#   file<TAB>path | dir<TAB>path | remote<TAB>text | nofile<TAB>
+ListIncludes() {
+  awk '
+  function StripComment(S,    I, C, Q, P, Out) {
+    Q = ""; Out = ""
+    for (I = 1; I <= length(S); I++) {
+      C = substr(S, I, 1)
+      if (Q != "") { Out = Out C; if (C == Q) Q = ""; continue }
+      if (C == "\"" || C == "\047") { Q = C; Out = Out C; continue }
+      if (C == "#") { P = substr(S, I - 1, 1); if (I == 1 || P == " " || P == "\t") break }
+      Out = Out C
+    }
+    sub(/[ \t\r]+$/, "", Out)
+    return Out
+  }
+  function Indent(S,    I, N) {
+    N = 0
+    for (I = 1; I <= length(S); I++) {
+      C = substr(S, I, 1)
+      if (C == " ") N++
+      else if (C == "\t") N += 8
+      else break
+    }
+    return N
+  }
+  function Trim(S) { sub(/^[ \t]+/, "", S); sub(/[ \t\r]+$/, "", S); return S }
+  function Unquote(S,    F, L) {
+    S = Trim(S)
+    if (length(S) >= 2) {
+      F = substr(S, 1, 1); L = substr(S, length(S), 1)
+      if ((F == "\"" && L == "\"") || (F == "\047" && L == "\047")) S = substr(S, 2, length(S) - 2)
+    }
+    return S
+  }
+  function BraceBalance(S,    I, C, Q, B) {
+    Q = ""; B = 0
+    for (I = 1; I <= length(S); I++) {
+      C = substr(S, I, 1)
+      if (Q != "") { if (C == Q) Q = ""; continue }
+      if (C == "\"" || C == "\047") { Q = C; continue }
+      if (C == "{") B++
+      else if (C == "}") B--
+    }
+    return B
+  }
+  function FlowFile(S,    R) {
+    # find "file:" key inside the flow mapping
+    if (match(S, /[{,][ \t]*file[ \t]*:/)) {
+      R = substr(S, RSTART + RLENGTH)
+      # value ends at , or } outside quotes
+      return FlowValue(R)
+    }
+    return ""
+  }
+  function FlowValue(R,    I, C, Q, Out) {
+    R = Trim(R); Q = ""; Out = ""
+    for (I = 1; I <= length(R); I++) {
+      C = substr(R, I, 1)
+      if (Q != "") { Out = Out C; if (C == Q) Q = ""; continue }
+      if (C == "\"" || C == "\047") { Q = C; Out = Out C; continue }
+      if (C == "," || C == "}") break
+      Out = Out C
+    }
+    return Unquote(Out)
+  }
+  function EmitInc(Kind, Path) {
+    if (Path ~ /^(github:[\/][\/]|https?:[\/][\/])/) print "remote" "\t" Path
+    else if (Kind == "dir") print "dir" "\t" Path
+    else print "file" "\t" Path
+  }
+  { Raw[NR] = $0 }
+  END {
+    N = NR
+    for (I = 1; I <= N; I++) {
+      Line = StripComment(Raw[I])
+      if (Line ~ /^[ \t]*$/) continue
+      # remote packages: github:// shorthand (with or without !include)
+      if (match(Line, /github:[\/][\/][^[:space:],}]+/)) {
+        print "remote" "\t" substr(Line, RSTART, RLENGTH)
+        continue
+      }
+      # remote packages: url:
+      if (match(Line, /(^|[ \t{,-])url[ \t]*:/)) {
+        R = substr(Line, RSTART + RLENGTH)
+        sub(/[,}].*$/, "", R)
+        R = Unquote(R)
+        if (R !~ /^(https?:[\/][\/]|github:[\/][\/])/) continue
+        print "remote" "\t" "url: " R
+        continue
+      }
+      if (!match(Line, /!include(_dir_(named|list|merge_list|merge_named))?[ \t]*([^A-Za-z0-9_]|$)/)) continue
+      Tag = substr(Line, RSTART, RLENGTH)
+      After = substr(Line, RSTART)
+      sub(/^!include(_dir_(named|list|merge_list|merge_named))?/, "", After)
+      Rest = Trim(After)
+      IsDir = (Tag ~ /!include_dir_/)
+      Ind = Indent(Line)
+      if (Rest ~ /^\{/) {
+        Flow = Rest
+        while (BraceBalance(Flow) > 0 && I < N) { I++; Flow = Flow " " StripComment(Raw[I]) }
+        F = FlowFile(Flow)
+        if (F == "") F = "[no file:]"
+        EmitInc("file", F)
+        continue
+      }
+      if (Rest == "" && !IsDir) {
+        # block form: look for an indented "file:" line
+        F = ""; J = I + 1
+        while (J <= N) {
+          L2 = StripComment(Raw[J])
+          if (L2 ~ /^[ \t]*$/) { J++; continue }
+          if (Indent(Raw[J]) <= Ind) break
+          T2 = Trim(L2); sub(/^- /, "", T2)
+          if (T2 ~ /^file[ \t]*:/) { F = Unquote(substr(T2, index(T2, ":") + 1)); break }
+          J++
+        }
+        if (F == "") print "nofile" "\t"
+        else EmitInc("file", F)
+        continue
+      }
+      if (Rest == "") { print "nofile" "\t"; continue }
+      # plain: take first token, or quoted string
+      if (Rest ~ /^"/) { match(Rest, /^"[^"]*"/); P = substr(Rest, 2, RLENGTH - 2) }
+      else if (Rest ~ /^\047/) { match(Rest, /^\047[^\047]*\047/); P = substr(Rest, 2, RLENGTH - 2) }
+      else { P = Rest; sub(/[ \t].*$/, "", P) }
+      EmitInc(IsDir ? "dir" : "file", P)
+    }
+  }
+  ' "$1"
+}
+
+# ---------------------------------------------------------------------------
+NormPath() {
+  # collapse . and .. lexically
+  local P="$1" Part Out="" Abs=0
+  [[ "$P" == /* ]] && Abs=1
+  local IFS=/
+  local Parts=()
+  read -ra Parts <<< "$P"
+  local Stack=()
+  for Part in "${Parts[@]}"; do
+    case "$Part" in
+      ""|.) ;;
+      ..) if [ ${#Stack[@]} -gt 0 ] && [ "${Stack[-1]}" != ".." ]; then unset 'Stack[-1]'; Stack=("${Stack[@]}")
+          elif [ $Abs -eq 0 ]; then Stack+=(".."); fi ;;
+      *) Stack+=("$Part") ;;
+    esac
+  done
+  Out=$(IFS=/; echo "${Stack[*]}")
+  [ $Abs -eq 1 ] && Out="/$Out"
+  [ -z "$Out" ] && Out="."
+  printf '%s' "$Out"
+}
+
+AbsOf() {  # absolute, lexically normalized; relative paths are relative to cwd
+  local P="$1"
+  case "$P" in /*) ;; *) P="$CwdAbs/$P" ;; esac
+  NormPath "$P"
+}
+
+RelToCwd() {  # path of $1 (absolute normalized) relative to cwd, ./ or ../ prefixed
+  local T="$1" C="$CwdAbs" Rest Pre
+  if [ "$BaseOnly" -eq 1 ]; then printf '%s' "${T##*/}"; return; fi
+  local -a TP=() CP=()
+  IFS=/ read -ra TP <<< "$T"
+  IFS=/ read -ra CP <<< "$C"
+  local I=0
+  while [ $I -lt ${#CP[@]} ] && [ $I -lt ${#TP[@]} ] && [ "${CP[$I]}" = "${TP[$I]}" ]; do I=$((I+1)); done
+  Pre=""; local J
+  for ((J = I; J < ${#CP[@]}; J++)); do Pre="$Pre../"; done
+  Rest=""
+  for ((J = I; J < ${#TP[@]}; J++)); do Rest="$Rest/${TP[$J]}"; done
+  Rest=${Rest#/}
+  if [ -z "$Pre" ]; then printf './%s' "$Rest"; else printf '%s%s' "$Pre" "$Rest"; fi
+}
+
+Label() {
+  RelToCwd "$1"
+}
+
+DirOf() { local P="$1"; if [[ "$P" == */* ]]; then printf '%s' "${P%/*}"; else printf '.'; fi; }
+
+SkippedName() {
+  local B="$1" L
+  L=$(printf '%s' "$B" | tr 'A-Z' 'a-z')
+  case "$B" in secrets.yaml|secrets.yml|.esphome|archive|TEMP|.git) return 0 ;; esac
+  case "$B" in _private*) return 0 ;; esac
+  case "$L" in *bak*|*backup*) return 0 ;; esac
+  case "$B" in .*.swp|.*.swo|*'~'|.\#*) return 0 ;; esac
+  case "$B" in .|..) ;; .*) return 0 ;; esac
+  return 1
+}
+
+# PrintNode children lists are built first (text + action), then consecutive
+# identical siblings are collapsed, then printed in tree style.
+# Parallel arrays for one sibling list: CText CAct (none|file|dir|cycle) CPath CChain
+
+BuildChildren() {
+  # children of file $1 at include level $2, chain $3 -> arrays OutText/OutAct/OutPath/OutChain
+  local File="$1" Level="$2" Chain="$3"
+  local -a Kinds=() Targets=()
+  local K T
+  OutText=(); OutAct=(); OutPath=(); OutChain=()
+  if [ -n "$IncDepth" ] && [ "$Level" -ge "$IncDepth" ]; then return; fi
+  while IFS="$Tab" read -r K T; do
+    [ -z "$K" ] && continue
+    Kinds+=("$K"); Targets+=("$T")
+  done < <(CachedIncludes "$File")
+  local Count=${#Kinds[@]} I Label Target Dir Resolved
+  for ((I = 0; I < Count; I++)); do
+    K=${Kinds[$I]}; T=${Targets[$I]}
+    case "$K" in
+      remote) OutText+=("[remote] $T"); OutAct+=("none"); OutPath+=(""); OutChain+=(""); continue ;;
+      nofile) OutText+=("[no file:] !include"); OutAct+=("none"); OutPath+=(""); OutChain+=(""); continue ;;
+    esac
+    Dir=$(DirOf "$File")
+    if [[ "$T" == /* ]]; then Target="$T"; else Target="$Dir/$T"; fi
+    Resolved=$(NormPath "$Target")
+    Label=$(Label "$(AbsOf "$Resolved")")
+    if [[ "$T" == *'$'* ]]; then
+      # show the including file's directory + written path so the folder part is clickable
+      if [ "$BaseOnly" -eq 1 ]; then Label="$T"
+      else
+        Label="$(Label "$(AbsOf "$Dir")")"
+        Label=${Label%/}
+        case "$Label" in
+          ""|.) Label="./$T" ;;
+          *) Label="$Label/$T" ;;
+        esac
+        [[ "$T" == /* ]] && Label="$T"
+      fi
+      OutText+=("$Label [unresolved]"); OutAct+=("none"); OutPath+=(""); OutChain+=("")
+      continue
+    fi
+    if [ "$K" = dir ]; then
+      if [ ! -d "$Resolved" ]; then
+        OutText+=("$Label/ [MISSING]"); OutAct+=("none")
+      else
+        OutText+=("$Label/ (dir)$(IgnMark "$(AbsOf "$Resolved")")"); OutAct+=("dir")
+      fi
+      OutPath+=("$Resolved"); OutChain+=("$Chain")
+      continue
+    fi
+    if [ ! -f "$Resolved" ]; then
+      OutText+=("$Label [MISSING]"); OutAct+=("none"); OutPath+=(""); OutChain+=("")
+      continue
+    fi
+    if [[ "$Chain" == *"|$Resolved|"* ]]; then
+      OutText+=("$Label [CYCLE]$(IgnMark "$(AbsOf "$Resolved")")"); OutAct+=("none"); OutPath+=(""); OutChain+=("")
+      continue
+    fi
+    OutText+=("$Label$(IgnMark "$(AbsOf "$Resolved")")"); OutAct+=("file"); OutPath+=("$Resolved"); OutChain+=("$Chain$Resolved|")
+  done
+}
+
+BuildDirKids() {
+  # yaml files directly in dir $1 (an !include_dir_* target), level $2, chain $3
+  local D="$1" Level="$2" Chain="$3"
+  local -a Kids=() Keep=()
+  local F Resolved
+  OutText=(); OutAct=(); OutPath=(); OutChain=()
+  if [ -n "$IncDepth" ] && [ "$Level" -ge "$IncDepth" ]; then return; fi
+  while IFS= read -r F; do Kids+=("$F"); done < <(find "$D" -maxdepth 1 -type f \( -name '*.yaml' -o -name '*.yml' \) | sort)
+  for F in "${Kids[@]}"; do SkippedName "${F##*/}" || Keep+=("$F"); done
+  for F in "${Keep[@]}"; do
+    Resolved=$(NormPath "$F")
+    OutText+=("$(Label "$(AbsOf "$F")")$(IgnMark "$(AbsOf "$F")")")
+    if [[ "$Chain" == *"|$Resolved|"* ]]; then OutAct+=("cycle"); else OutAct+=("file"); fi
+    OutPath+=("$Resolved"); OutChain+=("$Chain$Resolved|")
+  done
+}
+
+PrintList() {
+  # print sibling list CText/CAct/CPath/CChain with prefix $1, collapsing
+  # consecutive identical texts; children of a collapsed run are shown once
+  local Prefix="$1"
+  local -a LText=() LAct=() LPath=() LChain=() LNum=()
+  local -a SText=("${CText[@]}") SAct=("${CAct[@]}") SPath=("${CPath[@]}") SChain=("${CChain[@]}")
+  local N=${#SText[@]} I J
+  I=0
+  while [ $I -lt $N ]; do
+    J=$I
+    while [ $((J + 1)) -lt $N ] && [ "${SText[$((J + 1))]}" = "${SText[$I]}" ]; do J=$((J + 1)); done
+    LText+=("${SText[$I]}"); LAct+=("${SAct[$I]}"); LPath+=("${SPath[$I]}"); LChain+=("${SChain[$I]}")
+    LNum+=($((J - I + 1)))
+    I=$((J + 1))
+  done
+  local M=${#LText[@]} G Branch Next Txt
+  for ((G = 0; G < M; G++)); do
+    if [ $G -eq $((M - 1)) ]; then Branch="└── "; Next="$Prefix    "; else Branch="├── "; Next="$Prefix│   "; fi
+    Txt="${LText[$G]}"
+    [ "${LNum[$G]}" -gt 1 ] && Txt="$Txt (x${LNum[$G]})"
+    printf '%s%s%s\n' "$Prefix" "$Branch" "$Txt"
+    case "${LAct[$G]}" in
+      file)
+        BuildChildren "${LPath[$G]}" "$CurLevel" "${LChain[$G]}"
+        CText=("${OutText[@]}"); CAct=("${OutAct[@]}"); CPath=("${OutPath[@]}"); CChain=("${OutChain[@]}")
+        CurLevel=$((CurLevel + 1))
+        PrintList "$Next"
+        CurLevel=$((CurLevel - 1))
+        ;;
+      dir)
+        BuildDirKids "${LPath[$G]}" "$CurLevel" "${LChain[$G]}"
+        CText=("${OutText[@]}"); CAct=("${OutAct[@]}"); CPath=("${OutPath[@]}"); CChain=("${OutChain[@]}")
+        CurLevel=$((CurLevel + 1))
+        PrintList "$Next"
+        CurLevel=$((CurLevel - 1))
+        ;;
+      cycle) printf '%s%s[CYCLE]\n' "$Next" "└── " ;;
+    esac
+  done
+}
+
+PrintFileTree() {
+  local F="$1"
+  printf '\n%s\n' "$(Label "$(AbsOf "$F")")"
+  local R
+  R=$(NormPath "$F")
+  BuildChildren "$R" 0 "|$R|"
+  CText=("${OutText[@]}"); CAct=("${OutAct[@]}"); CPath=("${OutPath[@]}"); CChain=("${OutChain[@]}")
+  CurLevel=1
+  PrintList ""
+}
+
+WalkDir() {
+  local Start="$1" RootLabel="$2"
+  local MaxOpt=()
+  [ -n "$DirDepth" ] && MaxOpt=(-maxdepth "$DirDepth")
+  local -a Files=()
+  local F Rel Skip
+  while IFS= read -r F; do
+    Rel=${F#"$Start"/}
+    Skip=0
+    local IFS2=/
+    local P
+    local Parts=()
+    IFS=/ read -ra Parts <<< "$Rel"
+    for P in "${Parts[@]}"; do SkippedName "$P" && { Skip=1; break; }; done
+    [ $Skip -eq 1 ] && continue
+    if [ $Trimmed -eq 1 ] && ! IsUsed "$(NormPath "$Start/$Rel")"; then continue; fi
+    IgnoredHere "$(AbsOf "$Start/$Rel")" && continue
+    Files+=("$Rel")
+  done < <(find "$Start" "${MaxOpt[@]}" \( -type d \( -name .esphome -o -name archive -o -name TEMP -o -name .git -o -name '_private*' -o -iname '*bak*' -o -iname '*backup*' \) -prune \) -o \( -type f \( -name '*.yaml' -o -name '*.yml' \) -print \) | sort)
+  printf '\n%s\n' "$RootLabel"
+  if [ ${#Files[@]} -eq 0 ]; then
+    if [ $Trimmed -eq 1 ]; then echo "espinctree: no yaml files used by active devices in $Start" >&2
+    else echo "espinctree: no yaml files in $Start" >&2; fi
+    return
+  fi
+  local -a CText=() CAct=() CPath=() CChain=()
+  local Count=${#Files[@]} I R
+  for ((I = 0; I < Count; I++)); do
+    Rel=${Files[$I]}
+    R=$(NormPath "$Start/$Rel")
+    CText+=("$(Label "$(AbsOf "$Start/$Rel")")"); CAct+=("file"); CPath+=("$R"); CChain+=("|$R|")
+  done
+  CurLevel=1
+  PrintList ""
+}
+
+
+# ===========================================================================
+# v2: include cache, esphome root / active devices, -t -r -o -m
+
+declare -A IncCache=()
+CachedIncludes() {  # include list of file $1 (kind<TAB>path), parsed once per run
+  local F="$1"
+  if [ -z "${IncCache[$F]+x}" ]; then
+    IncCache[$F]=$(ListIncludes "$F"; printf x)
+  fi
+  printf '%s' "${IncCache[$F]}" | sed '$ s/x$//'
+}
+
+declare -A EdgeDone=()
+declare -A EdgeList=()    # file -> lines: kind<TAB>resolved<TAB>label
+declare -A KidsCache=()   # dir -> yaml files directly inside (skip rules)
+
+DirKids() {
+  local D="$1" F O=""
+  if [ -z "${KidsCache[$D]+x}" ]; then
+    while IFS= read -r F; do
+      SkippedName "${F##*/}" && continue
+      O+="$F"$'\n'
+    done < <(find "$D" -maxdepth 1 -type f \( -name '*.yaml' -o -name '*.yml' \) | sort)
+    KidsCache[$D]="$O"
+  fi
+  printf '%s' "${KidsCache[$D]}"
+}
+
+Edges() {  # fill EdgeList[$1]; kinds: f file, d dir, m missing, u unresolved
+  local File="$1" K T Dir Target Resolved L Out=""
+  [ -n "${EdgeDone[$File]+x}" ] && return
+  EdgeDone[$File]=1
+  while IFS="$Tab" read -r K T; do
+    [ -z "$K" ] && continue
+    case "$K" in remote|nofile) continue ;; esac
+    Dir=$(DirOf "$File")
+    if [[ "$T" == /* ]]; then Target="$T"; else Target="$Dir/$T"; fi
+    Resolved=$(NormPath "$Target")
+    L=$(Label "$(AbsOf "$Resolved")")
+    if [[ "$T" == *'$'* ]]; then
+      if [ "$BaseOnly" -eq 1 ]; then L="$T"
+      else
+        L="$(Label "$(AbsOf "$Dir")")"; L=${L%/}
+        case "$L" in ""|.) L="./$T" ;; *) L="$L/$T" ;; esac
+        [[ "$T" == /* ]] && L="$T"
+      fi
+      Out+="u"$'\t'"$Resolved"$'\t'"$L [unresolved]"$'\n'
+      continue
+    fi
+    if [ "$K" = dir ]; then
+      if [ -d "$Resolved" ]; then Out+="d"$'\t'"$Resolved"$'\t'"$L/ (dir)$(IgnMark "$(AbsOf "$Resolved")")"$'\n'
+      else Out+="m"$'\t'"$Resolved"$'\t'"$L/ [MISSING]"$'\n'; fi
+      continue
+    fi
+    if [ ! -f "$Resolved" ]; then Out+="m"$'\t'"$Resolved"$'\t'"$L [MISSING]"$'\n'; continue; fi
+    Out+="f"$'\t'"$Resolved"$'\t'"$L$(IgnMark "$(AbsOf "$Resolved")")"$'\n'
+  done < <(CachedIncludes "$File")
+  EdgeList[$File]="$Out"
+}
+
+# ---- esphome root and active devices -------------------------------------
+EspRoot=""
+
+# ===========================================================================
+# v2.1: .gitignore filtering (one git check-ignore call per run, in memory only)
+IgnoreOn=0
+IgnoreReady=0
+declare -A Ignored=()
+
+InitIgnore() {
+  [ $IgnoreReady -eq 1 ] && return
+  IgnoreReady=1
+  command -v git >/dev/null 2>&1 || return
+  FindEspRoot >/dev/null 2>&1 || return
+  [ "$(git -C "$EspRoot" rev-parse --is-inside-work-tree 2>/dev/null)" = "true" ] || return
+  local P
+  while IFS= read -r P; do
+    [ -n "$P" ] && Ignored["$EspRoot/${P%//}"]=1
+  done < <(cd "$EspRoot" && find . -path ./.git -prune -o -print | sed 's#^\./##' | git -C "$EspRoot" check-ignore --stdin 2>/dev/null)
+  IgnoreOn=1
+}
+
+IsIgnored() {  # $1 absolute normalized path
+  [ $IgnoreOn -eq 1 ] || return 1
+  [ -n "${Ignored[$1]+x}" ]
+}
+
+IgnMark() {  # prints " [ignored]" if $1 (absolute) is git-ignored
+  IsIgnored "$1" && printf ' [ignored]'
+  return 0
+}
+
+StartInIgnored() {  # $1 absolute path of the start dir/file: itself or an ancestor ignored?
+  local P="$1"
+  [ $IgnoreOn -eq 1 ] || return 1
+  while :; do
+    IsIgnored "$P" && return 0
+    [ "$P" = "$EspRoot" ] && break
+    [ "$P" = "/" ] && break
+    [[ "$P" == "$EspRoot"/* ]] || break
+    P=${P%/*}
+  done
+  return 1
+}
+
+FilterIgnored=1   # set per argument/walk
+SetFilterFor() {  # $1 start path (relative or absolute)
+  FilterIgnored=1
+  StartInIgnored "$(AbsOf "$1")" && FilterIgnored=0
+  return 0
+}
+
+IgnoredHere() {  # $1 absolute path: ignored and filtering applies
+  [ $FilterIgnored -eq 1 ] && IsIgnored "$1"
+}
+
+HasTopYaml() {  # $1 dir: has at least one top-level *.yaml / *.yml
+  local F
+  set +f
+  for F in "$1"/*.yaml "$1"/*.yml; do
+    if [ -f "$F" ]; then set -f; return 0; fi
+  done
+  set -f
+  return 1
+}
+
+FindEspRoot() {  # v2.1 generic root detection, first match wins
+  local D T
+  # 1. -R DIR or TREEINC_ROOT
+  if [ -n "$RootOpt" ]; then
+    if [ -d "$RootOpt" ]; then EspRoot=$(cd "$RootOpt" && pwd -P); return 0; fi
+    echo "espinctree: -R folder not found: $RootOpt" >&2; return 1
+  fi
+  if [ -n "${TREEINC_ROOT}" ]; then
+    if [ -d "$TREEINC_ROOT" ]; then EspRoot=$(cd "$TREEINC_ROOT" && pwd -P); return 0; fi
+    echo "espinctree: TREEINC_ROOT folder not found: $TREEINC_ROOT" >&2; return 1
+  fi
+  # 2. git top folder, if it has top-level yaml
+  if command -v git >/dev/null 2>&1; then
+    T=$(git -C "$CwdAbs" rev-parse --show-toplevel 2>/dev/null)
+    if [ -n "$T" ] && [ -d "$T" ] && HasTopYaml "$T"; then
+      EspRoot=$(cd "$T" && pwd -P)
+      # cwd is the git top and holds a nested esphome git repo with top-level
+      # yaml (e.g. HA /config with /config/esphome): use that folder
+      if [ "$EspRoot" = "$CwdAbs" ] && [ -e "$EspRoot/esphome/.git" ]; then
+        T2=$(git -C "$EspRoot/esphome" rev-parse --show-toplevel 2>/dev/null)
+        if [ -n "$T2" ] && [ "$(cd "$T2" && pwd -P)" = "$(cd "$EspRoot/esphome" && pwd -P)" ] && HasTopYaml "$EspRoot/esphome"; then
+          EspRoot=$(cd "$EspRoot/esphome" && pwd -P)
+        fi
+      fi
+      return 0
+    fi
+  fi
+  # 3. walk up to the first folder holding secrets.yaml or .esphome/
+  D="$CwdAbs"
+  while :; do
+    if [ -f "$D/secrets.yaml" ] || [ -d "$D/.esphome" ]; then EspRoot="$D"; return 0; fi
+    [ "$D" = "/" ] && break
+    D=${D%/*}; [ -z "$D" ] && D="/"
+  done
+  # 4. the current folder
+  EspRoot="$CwdAbs"
+  return 0
+}
+
+ActiveDevices() {  # top-level *.yaml / *.yml of EspRoot, sorted
+  local F B
+  set +f
+  for F in "$EspRoot"/*.yaml "$EspRoot"/*.yml; do
+    [ -f "$F" ] || continue
+    B=${F##*/}
+    case "$B" in A_README.yaml|A_README.yml|secrets.yaml|secrets.yml|.*|_*) continue ;; esac
+    SkippedName "$B" && continue
+    grep -q '^esphome:' "$F" 2>/dev/null || continue
+    IgnoredHere "$(AbsOf "$F")" && continue
+    printf '%s\n' "$F"
+  done | sort
+  set -f
+}
+
+declare -A Used=()
+UsedReady=0
+MarkUsed() {  # mark file $1 and everything it includes, directly or indirectly
+  local File="$1" Kind Res L K
+  [ -n "${Used[$File]+x}" ] && return
+  Used[$File]=1
+  Edges "$File"
+  while IFS="$Tab" read -r Kind Res L; do
+    [ -z "$Kind" ] && continue
+    case "$Kind" in
+      f) MarkUsed "$Res" ;;
+      d) while IFS= read -r K; do [ -n "$K" ] && MarkUsed "$(NormPath "$K")"; done < <(DirKids "$Res") ;;
+    esac
+  done <<< "${EdgeList[$File]}"
+}
+
+BuildUsed() {
+  [ $UsedReady -eq 1 ] && return 0
+  FindEspRoot || return 1
+  local D
+  while IFS= read -r D; do [ -n "$D" ] && MarkUsed "$(NormPath "$D")"; done < <(ActiveDevices)
+  UsedReady=1
+}
+
+IsUsed() { local A; A=$(AbsOf "$1"); [ -n "${Used[$A]+x}" ]; }
+
+# ---- line trees: input lines "depth<TAB>text", depth 0 = top line(s) -------
+PrintLines() {
+  local -a Dep=() Txt=()
+  local D T
+  while IFS="$Tab" read -r D T; do Dep+=("$D"); Txt+=("$T"); done
+  local N=${#Dep[@]} I J K Last Cont Prefix
+  for ((I = 0; I < N; I++)); do
+    D=${Dep[$I]}
+    if [ "$D" -eq 0 ]; then printf '%s\n' "${Txt[$I]}"; continue; fi
+    Last=1
+    for ((J = I + 1; J < N; J++)); do
+      [ "${Dep[$J]}" -lt "$D" ] && break
+      if [ "${Dep[$J]}" -eq "$D" ]; then Last=0; break; fi
+    done
+    Prefix=""
+    for ((K = 1; K < D; K++)); do
+      Cont=0
+      for ((J = I + 1; J < N; J++)); do
+        [ "${Dep[$J]}" -lt "$K" ] && break
+        if [ "${Dep[$J]}" -eq "$K" ]; then Cont=1; break; fi
+      done
+      if [ $Cont -eq 1 ]; then Prefix+="│   "; else Prefix+="    "; fi
+    done
+    if [ $Last -eq 1 ]; then printf '%s└── %s\n' "$Prefix" "${Txt[$I]}"; else printf '%s├── %s\n' "$Prefix" "${Txt[$I]}"; fi
+  done
+}
+
+# CollapseLines: input "depth<TAB>text" tree lines (preorder). Consecutive identical
+# siblings (same depth and text) collapse into one line with " (xN)"; the children
+# of the first one are kept. Non-adjacent repeats stay separate.
+CollapseLines() {
+  awk -F '\t' '
+  function EndOf(s,   e) {  # last index of subtree starting at s
+    e = s
+    while (e < N && Dep[e + 1] > Dep[s]) e++
+    return e
+  }
+  function Emit(s, e, cnt,   j, cs, ce, ccnt) {
+    print Dep[s] "\t" Txt[s] (cnt > 1 ? " (x" cnt ")" : "")
+    k2 = s + 1
+    while (k2 <= e) {
+      cs = k2; ce = EndOf(k2); ccnt = 1
+      j = ce + 1
+      while (j <= e && Dep[j] == Dep[k2] && Txt[j] == Txt[k2]) { ccnt++; j = EndOf(j) + 1 }
+      Emit(cs, ce, ccnt)
+      k2 = j
+    }
+  }
+  { N++; Dep[N] = $1 + 0; Txt[N] = substr($0, index($0, "\t") + 1) }
+  END {
+    i = 1
+    while (i <= N) {
+      s = i; e = EndOf(i); cnt = 1
+      j = e + 1
+      while (j <= N && Dep[j] == Dep[i] && Txt[j] == Txt[i]) { cnt++; j = EndOf(j) + 1 }
+      Emit(s, e, cnt)
+      i = j
+    }
+  }
+  '
+}
+
+ShowLines() { CollapseLines | PrintLines; }
+
+# ---- -m : problems ---------------------------------------------------------
+ProbLines=""
+ProbFound=0
+CollectProblems() {  # file $1, include level $2, chain $3, depth $4
+  local File="$1" Level="$2" Chain="$3" Depth="$4" Kind Res L K Save Before
+  if [ -n "$IncDepth" ] && [ "$Level" -ge "$IncDepth" ]; then return; fi
+  Edges "$File"
+  while IFS="$Tab" read -r Kind Res L; do
+    [ -z "$Kind" ] && continue
+    case "$Kind" in
+      m|u)
+        ProbLines+="$Depth"$'\t'"$L"$'\n'; ProbFound=1 ;;
+      f)
+        if [[ "$Chain" == *"|$Res|"* ]]; then
+          ProbLines+="$Depth"$'\t'"$L [CYCLE]"$'\n'; ProbFound=1
+        else
+          Save="$ProbLines"; Before=$ProbFound
+          ProbLines+="$Depth"$'\t'"$L"$'\n'
+          CollectProblems "$Res" $((Level + 1)) "$Chain$Res|" $((Depth + 1))
+          [ $ProbFound -eq $Before ] && ProbLines="$Save"
+        fi ;;
+      d)
+        Save="$ProbLines"; Before=$ProbFound
+        ProbLines+="$Depth"$'\t'"$L"$'\n'
+        while IFS= read -r K; do
+          [ -z "$K" ] && continue
+          K=$(NormPath "$K")
+          if [[ "$Chain" == *"|$K|"* ]]; then
+            ProbLines+="$((Depth + 1))"$'\t'"$(Label "$(AbsOf "$K")") [CYCLE]"$'\n'; ProbFound=1
+          else
+            local Save2="$ProbLines"; local B3=$ProbFound
+            ProbLines+="$((Depth + 1))"$'\t'"$(Label "$(AbsOf "$K")")"$'\n'
+            CollectProblems "$K" $((Level + 2)) "$Chain$K|" $((Depth + 2))
+            [ $ProbFound -eq $B3 ] && ProbLines="$Save2"
+          fi
+        done < <(DirKids "$Res")
+        [ $ProbFound -eq $Before ] && ProbLines="$Save"
+        ;;
+    esac
+  done <<< "${EdgeList[$File]}"
+}
+
+ProblemsOfRoot() {  # print problem tree for root file $1 if it has problems
+  local R
+  R=$(NormPath "$1")
+  ProbLines="0"$'\t'"$(Label "$(AbsOf "$R")")"$'\n'
+  ProbFound=0
+  CollectProblems "$R" 0 "|$R|" 1
+  if [ $ProbFound -eq 1 ]; then
+    printf '\n'
+    printf '%s' "$ProbLines" | ShowLines
+    ProbRoots=$((ProbRoots + 1))
+  fi
+}
+ProbRoots=0
+
+# ---- -r : reverse ----------------------------------------------------------
+RevTarget=""
+FindChains() {  # file $1, level $2, chain $3, depth of its children $4
+  local File="$1" Level="$2" Chain="$3" Depth="$4" Kind Res L K Save Before
+  if [ -n "$IncDepth" ] && [ "$Level" -ge "$IncDepth" ]; then return; fi
+  Edges "$File"
+  while IFS="$Tab" read -r Kind Res L; do
+    [ -z "$Kind" ] && continue
+    case "$Kind" in
+      f)
+        if [ "$Res" = "$RevTarget" ]; then
+          RevLines+="$Depth"$'\t'"$L"$'\n'; RevFoundChain=1
+        elif [[ "$Chain" != *"|$Res|"* ]]; then
+          Save="$RevLines"; Before=$RevFoundChain
+          RevLines+="$Depth"$'\t'"$L"$'\n'
+          FindChains "$Res" $((Level + 1)) "$Chain$Res|" $((Depth + 1))
+          [ $RevFoundChain -eq $Before ] && RevLines="$Save"
+        fi ;;
+      d)
+        Save="$RevLines"; Before=$RevFoundChain
+        RevLines+="$Depth"$'\t'"$L"$'\n'
+        while IFS= read -r K; do
+          [ -z "$K" ] && continue
+          K=$(NormPath "$K")
+          if [ "$K" = "$RevTarget" ]; then
+            RevLines+="$((Depth + 1))"$'\t'"$(Label "$(AbsOf "$K")")"$'\n'; RevFoundChain=1
+          elif [[ "$Chain" != *"|$K|"* ]]; then
+            local SaveK="$RevLines"; local BK=$RevFoundChain
+            RevLines+="$((Depth + 1))"$'\t'"$(Label "$(AbsOf "$K")")"$'\n'
+            FindChains "$K" $((Level + 2)) "$Chain$K|" $((Depth + 2))
+            [ $RevFoundChain -eq $BK ] && RevLines="$SaveK"
+          fi
+        done < <(DirKids "$Res")
+        [ $RevFoundChain -eq $Before ] && RevLines="$Save"
+        ;;
+    esac
+  done <<< "${EdgeList[$File]}"
+}
+
+ReverseCmd() {
+  local F="$1" Dev R All="" Count=0
+  BuildUsed || return 1
+  RevTarget=$(AbsOf "$F")
+  if [ ! -e "$RevTarget" ]; then echo "espinctree: note: $F does not exist; searching for includes that resolve to it" >&2; fi
+  All="0"$'\t'"$(Label "$RevTarget")"$'\n'
+  while IFS= read -r Dev; do
+    [ -z "$Dev" ] && continue
+    R=$(NormPath "$Dev")
+    RevLines="1"$'\t'"$(Label "$(AbsOf "$R")")"$'\n'
+    RevFoundChain=0
+    if [ "$R" = "$RevTarget" ]; then :; fi
+    FindChains "$R" 0 "|$R|" 2
+    if [ $RevFoundChain -eq 1 ]; then All+="$RevLines"; Count=$((Count + 1)); fi
+  done < <(ActiveDevices)
+  printf '\n'
+  printf '%s' "$All" | ShowLines
+  printf '%d active device(s) include %s\n' "$Count" "$(Label "$RevTarget")"
+}
+
+# ---- -o : orphans ----------------------------------------------------------
+OrphanSkip() {  # extra skip for -o: OLD/ and TESTS/ path parts (any case OLD)
+  local Rel="$1" P
+  local -a Parts=()
+  IFS=/ read -ra Parts <<< "$Rel"
+  for P in "${Parts[@]}"; do
+    case "$P" in OLD|old|Old|.OLD|TESTS|tests) return 0 ;; esac
+    SkippedName "$P" && return 0
+  done
+  return 1
+}
+
+OrphansCmd() {
+  BuildUsed || return 1
+  local F Rel Count=0 Total=0
+  printf '\n'
+  while IFS= read -r F; do
+    Rel=${F#"$EspRoot"/}
+    OrphanSkip "$Rel" && continue
+    IgnoredHere "$(AbsOf "$F")" && continue
+    Total=$((Total + 1))
+    if ! IsUsed "$(NormPath "$F")"; then
+      printf '%s\n' "$(Label "$(AbsOf "$F")")"
+      Count=$((Count + 1))
+    fi
+  done < <(find "$EspRoot" -mindepth 2 \( -type d \( -name .esphome -o -name archive -o -name TEMP -o -name .git -o -name '_private*' -o -iname '*bak*' -o -iname '*backup*' -o -iname 'old' -o -name '.OLD' -o -name TESTS \) -prune \) -o \( -type f \( -name '*.yaml' -o -name '*.yml' \) -print \) | sort)
+  printf '%d orphan(s) of %d yaml file(s) in subfolders of the root (not used by any active device)\n' "$Count" "$Total"
+}
+
+# ---- roots for -m without -t ----------------------------------------------
+DirYamlFiles() {  # yaml files of a directory walk, same rules as WalkDir
+  local Start="$1" MaxOpt=() F Rel Skip P
+  [ -n "$DirDepth" ] && MaxOpt=(-maxdepth "$DirDepth")
+  while IFS= read -r F; do
+    Rel=${F#"$Start"/}
+    Skip=0
+    local -a Parts=()
+    IFS=/ read -ra Parts <<< "$Rel"
+    for P in "${Parts[@]}"; do SkippedName "$P" && { Skip=1; break; }; done
+    [ $Skip -eq 1 ] && continue
+    IgnoredHere "$(AbsOf "$Start/$Rel")" && continue
+    printf '%s\n' "$Start/$Rel"
+  done < <(find "$Start" "${MaxOpt[@]}" \( -type d \( -name .esphome -o -name archive -o -name TEMP -o -name .git -o -name '_private*' -o -iname '*bak*' -o -iname '*backup*' \) -prune \) -o \( -type f \( -name '*.yaml' -o -name '*.yml' \) -print \) | sort)
+}
+
+CurLevel=1
+declare -a CText=() CAct=() CPath=() CChain=()
+CwdAbs=$(pwd -P)
+InitIgnore
+
+NoArgs=0
+[ "${Args[*]}" = "." ] && NoArgs=1
+
+ActiveDeviceTrees() {  # one tree per active device
+  local D
+  while IFS= read -r D; do [ -n "$D" ] && PrintFileTree "$D"; done < <(ActiveDevices)
+}
+
+if [ $OptR -eq 1 ] || [ $OptO -eq 1 ]; then
+  if [ $OptR -eq 1 ] && [ $OptO -eq 1 ]; then echo "espinctree: -r and -o cannot be combined" >&2; exit 2; fi
+  if [ $OptM -eq 1 ]; then echo "espinctree: -m cannot be combined with -r or -o" >&2; exit 2; fi
+  SetFilterFor "."
+  if [ $OptR -eq 1 ]; then ReverseCmd "$RevFile" || Errors=1
+  else OrphansCmd || Errors=1; fi
+  echo
+  exit $Errors
+fi
+
+if [ $OptM -eq 1 ]; then
+  if [ $OptT -eq 1 ]; then
+    BuildUsed || exit 1
+    SetFilterFor "."
+    while IFS= read -r D; do [ -n "$D" ] && ProblemsOfRoot "$D"; done < <(ActiveDevices)
+  else
+    for A in "${Args[@]}"; do
+      A2=${A%/}; [ -z "$A2" ] && A2="/"
+      SetFilterFor "$A2"
+      if [ -d "$A2" ]; then
+        while IFS= read -r D; do [ -n "$D" ] && ProblemsOfRoot "$D"; done < <(DirYamlFiles "$A2")
+      elif [ -f "$A2" ]; then
+        ProblemsOfRoot "$A2"
+      else
+        echo "espinctree: not found: $A" >&2; Errors=1
+      fi
+    done
+  fi
+  [ $ProbRoots -eq 0 ] && printf '\nespinctree: no [MISSING], [CYCLE] or [unresolved] problems found\n'
+  echo
+  exit $Errors
+fi
+
+if [ $OptT -eq 1 ]; then
+  BuildUsed || exit 1
+  if [ $NoArgs -eq 1 ]; then
+    SetFilterFor "."
+    if [ "$CwdAbs" = "$EspRoot" ]; then
+      ActiveDeviceTrees
+    elif [[ "$EspRoot" == "$CwdAbs"/* ]]; then
+      # cwd is above the esphome root (e.g. /config): act as if run from the root
+      ActiveDeviceTrees
+    else
+      Trimmed=1
+      WalkDir "." "."
+    fi
+  else
+    for A in "${Args[@]}"; do
+      A2=${A%/}; [ -z "$A2" ] && A2="/"
+      SetFilterFor "$A2"
+      if [ -d "$A2" ]; then
+        if [ "$(AbsOf "$A2")" = "$EspRoot" ]; then
+          ActiveDeviceTrees
+        else
+          Trimmed=1
+          WalkDir "$A2" "$A"
+          Trimmed=0
+        fi
+      elif [ -f "$A2" ]; then
+        if IsUsed "$(NormPath "$(AbsOf "$A2")")"; then PrintFileTree "$A2"
+        else printf '\nespinctree: %s is not used by any active device\n' "$A"; fi
+      else
+        echo "espinctree: not found: $A" >&2; Errors=1
+      fi
+    done
+  fi
+  echo
+  exit $Errors
+fi
+
+for A in "${Args[@]}"; do
+  A2=${A%/}; [ -z "$A2" ] && A2="/"
+  SetFilterFor "$A2"
+  if [ -d "$A2" ]; then
+    WalkDir "$A2" "$A"
+  elif [ -f "$A2" ]; then
+    PrintFileTree "$A2"
+  else
+    echo "espinctree: not found: $A" >&2
+    Errors=1
+  fi
+done
+echo
+exit $Errors
+
+# End

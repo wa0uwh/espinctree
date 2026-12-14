@@ -1,0 +1,18 @@
+# Demo device: garage door controller
+substitutions:
+  devName: garage-door
+
+esphome:
+  name: ${devName}
+  friendly_name: Garage Door
+
+esp8266:
+  board: d1_mini
+
+packages:
+  base: !include common/base.yaml
+  # status LED listed twice (top and bottom of the door frame) -> collapsed (x2)
+  led_top: !include common/status_led.yaml
+  led_bottom: !include common/status_led.yaml
+  # this file was renamed and no longer exists -> [MISSING]
+  cover: !include common/garage_cover.yaml

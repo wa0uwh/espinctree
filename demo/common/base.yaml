@@ -1,0 +1,6 @@
+# Shared base: network plus status LED
+packages:
+  wifi: !include network/wifi.yaml
+  api: !include network/api.yaml
+  ota: !include network/ota.yaml
+  led: !include status_led.yaml

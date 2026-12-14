@@ -1,0 +1,9 @@
+# Not used by any device yet (orphan)
+sensor:
+  - platform: bme280_i2c
+    temperature:
+      name: Temperature
+    humidity:
+      name: Humidity
+    pressure:
+      name: Pressure

@@ -1,0 +1,5 @@
+# Demo .gitignore
+secrets.yaml
+.common-scratch/
+*.swp
+*~

@@ -1,0 +1,6 @@
+sensor:
+  - platform: sht3xd
+    temperature:
+      name: Temperature
+    humidity:
+      name: Humidity

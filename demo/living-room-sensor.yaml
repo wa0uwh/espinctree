@@ -1,0 +1,15 @@
+# Demo device: living room temperature/humidity
+substitutions:
+  devName: living-room-sensor
+
+esphome:
+  name: ${devName}
+  friendly_name: Living Room Sensor
+
+esp32:
+  board: esp32dev
+
+packages:
+  wifi: !include common/network/wifi.yaml
+  api: !include common/network/api.yaml
+  dht: !include common/sensors/dht22.yaml

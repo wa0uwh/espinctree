@@ -1,0 +1,8 @@
+sensor:
+  - platform: dht
+    pin: GPIO4
+    model: DHT22
+    temperature:
+      name: Temperature
+    humidity:
+      name: Humidity

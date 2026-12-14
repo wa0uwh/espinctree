@@ -1,0 +1,9 @@
+# Editor swap and temp files
+.*.swp
+.*.swo
+*~
+.#*
+
+# ESPHome build output and secrets (demo or local testing)
+.esphome/
+secrets.yaml
